@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en-GB"><head><meta charset="utf-8"><title>Scan a box</title>
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer"><link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <!-- The pictures can't go anywhere but back to the page that opened this one: the only outside address allowed is the barcode reader's. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; connect-src https://cdn.jsdelivr.net; style-src 'unsafe-inline'; media-src blob:; img-src data: blob:; base-uri 'none'; form-action 'none'">
 <style>
@@ -86,9 +86,11 @@ function load() {
   return (async () => {
     const wasm = fetch(CDN + 'reader/zxing_reader.wasm', { integrity: SUM[1] }).then(r => { if (!r.ok) throw new Error('reader'); return r.arrayBuffer(); });
     await new Promise((ok, no) => document.head.append(Object.assign(document.createElement('script'), { src: CDN + 'iife/reader/index.js', integrity: SUM[0], crossOrigin: 'anonymous', onload: ok, onerror: no })));
-    ZXingWASM.prepareZXingModule({ overrides: { wasmBinary: await wasm } }); return ZXingWASM;
+    await ZXingWASM.prepareZXingModule({ overrides: { wasmBinary: await wasm }, fireImmediately: true }); return ZXingWASM;
   })();
 }
+const loading = load(); loading.catch(() => {}); // At the same time as the camera, so neither waits for the other.
+const FORMATS = ['DataMatrix', 'QRCode', 'EAN13', 'EAN8', 'UPCA', 'UPCE', 'Code128', 'Code39', 'ITF', 'DataBar', 'DataBarExpanded'];
 async function open() {
   try {
     const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
@@ -107,12 +109,12 @@ function area(all) {
   return { x, y, w: Math.min(W - x, (f.width + 2 * m) / k), h: Math.min(H - y, (f.height + 2 * m) / k), k, ox, oy };
 }
 async function look() {
-  try { reader = await load(); } catch (e) { return say('The barcode reader didn\'t load. Please tap "Take a photo".'); }
+  try { reader = await loading; } catch (e) { return say('The barcode reader didn\'t load. Please tap "Take a photo".'); }
   const c = document.createElement('canvas'), x = c.getContext('2d', { willReadFrequently: true }), seen = new Map(), began = Date.now(); let first = 0;
   for (let n = 0; !over; n++) {
     if (want !== 'scan' || v.readyState < 2 || !v.videoWidth || document.hidden) { await wait(120); continue; }
     const a = area(n % 3 === 2), s = Math.min(1, (n % 3 === 2 ? 1500 : 1000) / Math.max(a.w, a.h)); c.width = Math.round(a.w * s); c.height = Math.round(a.h * s); x.drawImage(v, a.x, a.y, a.w, a.h, 0, 0, c.width, c.height);
-    let found = []; try { found = (await reader.readBarcodes(x.getImageData(0, 0, c.width, c.height), { tryHarder: true, tryRotate: true, tryDownscale: true, binarizer: n % 2 ? 'GlobalHistogram' : 'LocalAverage', maxNumberOfSymbols: 6, textMode: 'Plain' })).filter(r => r.isValid); } catch (e) { console.warn('Reader: ' + e); }
+    let found = []; try { found = (await reader.readBarcodes(x.getImageData(0, 0, c.width, c.height), { tryHarder: true, tryRotate: true, tryDownscale: true, formats: FORMATS, binarizer: n % 2 ? 'GlobalHistogram' : 'LocalAverage', maxNumberOfSymbols: 6, textMode: 'Plain' })).filter(r => r.isValid); } catch (e) { console.warn('Reader: ' + e); }
     if (over || want !== 'scan') continue;
     found.forEach(r => { const o = seen.get(r.text) || { n: 0, code: { text: r.text, format: r.format, gs1: r.contentType === 'GS1' } }; o.n++; seen.set(r.text, o); });
     if (found.length) $('#mark').setAttribute('points', ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'].map(q => { const pt = found[0].position[q]; return ((pt.x / s + a.x) * a.k + a.ox).toFixed(1) + ',' + ((pt.y / s + a.y) * a.k + a.oy).toFixed(1); }).join(' '));
@@ -120,9 +122,9 @@ async function look() {
     const codes = [...seen.values()].filter(o => o.n > 1 || /matrix|qr/i.test(o.code.format)).map(o => o.code), got = fromCodes(codes);
     if (got.clash) { seen.clear(); first = 0; $('#mark').setAttribute('points', ''); say('I can see more than one box. Please show one at a time.'); await wait(500); continue; }
     if (got.code && got.batch && got.expiry) return finish(codes);
-    if (got.code || got.batch || got.expiry) { first = first || Date.now(); if (Date.now() - first > 2500) return finish(codes); say('Got the first code. Looking for the batch and date.'); }
+    if (got.code || got.batch || got.expiry) { first = first || Date.now(); if (Date.now() - first > 1500) return finish(codes); say('Got the first code. Looking for the batch and date.'); }
     else if (found.length) say('That code has no product details. Try the square one.'); else if (Date.now() - began > 12000) say('No barcode? Tap "Take a photo".');
-    await wait(30);
+    await wait(0);
   }
 }
 /** Seen, heard and, on phones that allow it, felt. iPhones don't let web pages vibrate. */
@@ -131,8 +133,10 @@ async function finish(codes) {
   const k = Math.min(1, 2000 / Math.max(v.videoWidth, v.videoHeight)), c = document.createElement('canvas'); c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); v.pause();
   body.classList.add('got'); say('Got it'); if (navigator.vibrate) navigator.vibrate(80);
   if (sound && sound.state === 'running') { const o = sound.createOscillator(), g = sound.createGain(), t = sound.currentTime; o.frequency.value = 1750; g.gain.setValueAtTime(.25, t); g.gain.exponentialRampToValueAtTime(.001, t + .16); o.connect(g).connect(sound.destination); o.start(t); o.stop(t + .17); beeped = true; }
-  const shot = await new Promise(r => c.toBlob(r, 'image/jpeg', .88)); await wait(450); stop();
-  if (window.opener && page) { window.opener.postMessage({ camera: 'done', codes, shot, beeped }, page); window.close(); await wait(900); say('Done. You can close this and go back to the stock page.'); }
+  const tick = wait(350), shot = await new Promise(r => c.toBlob(r, 'image/jpeg', .88));
+  if (window.opener && page) window.opener.postMessage({ camera: 'done', codes, shot, beeped }, page); // The stock page starts on it while the tick still shows.
+  await tick; stop();
+  if (window.opener && page) { window.close(); await wait(900); say('Done. You can close this and go back to the stock page.'); }
   else { const g = fromCodes(codes); say(codes.length ? 'Found' + (g.batch ? ': batch ' + g.batch : ' a product code') + (g.expiry ? ', use by ' + g.expiry.split('-').reverse().join('/') : '') + '. Nothing was saved. To add stock, open the scanner from the stock page.' : 'Photo taken, but not saved. Open the scanner from the stock page.'); }
 }
 const stop = () => { if (track) track.stop(); }; addEventListener('pagehide', stop);
