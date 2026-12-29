@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en-GB"><head><meta charset="utf-8"><title>Scan a box</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">
+<!-- The pictures can't go anywhere but back to the page that opened this one: the only outside address allowed is the barcode reader's. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; connect-src https://cdn.jsdelivr.net; style-src 'unsafe-inline'; media-src blob:; img-src data: blob:; base-uri 'none'; form-action 'none'">
+<style>
+:root{--ok:#2FBF71}*{box-sizing:border-box}html,body{margin:0;height:100%;background:#111;color:#fff;font:600 18px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#frame{position:fixed;left:50%;top:40%;width:min(78vw,46vh,420px);aspect-ratio:1;transform:translate(-50%,-50%);border-radius:28px;box-shadow:0 0 0 200vmax rgba(0,0,0,.5);transition:transform .18s,box-shadow .18s}
+#frame i{position:absolute;width:44px;height:44px;border:6px solid #fff;transition:border-color .15s}#frame i:nth-child(1){left:0;top:0;border-right:0;border-bottom:0;border-radius:28px 0 0 0}#frame i:nth-child(2){right:0;top:0;border-left:0;border-bottom:0;border-radius:0 28px 0 0}#frame i:nth-child(3){left:0;bottom:0;border-right:0;border-top:0;border-radius:0 0 0 28px}#frame i:nth-child(4){right:0;bottom:0;border-left:0;border-top:0;border-radius:0 0 28px 0}
+#line{position:absolute;left:8%;right:8%;height:3px;border-radius:2px;background:#fff;opacity:.85;animation:sweep 1.9s ease-in-out infinite alternate}@keyframes sweep{from{top:10%}to{top:90%}}@media(prefers-reduced-motion:reduce){#line{animation:none;top:50%}}
+#tick{position:absolute;inset:0;margin:auto;width:112px;height:112px;border-radius:50%;background:var(--ok);display:grid;place-items:center;transform:scale(0);transition:transform .22s cubic-bezier(.2,1.6,.4,1)}
+svg.over{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}polygon{fill:rgba(47,191,113,.3);stroke:var(--ok);stroke-width:5;stroke-linejoin:round}
+.got #frame{transform:translate(-50%,-50%) scale(1.04);box-shadow:0 0 0 200vmax rgba(18,92,52,.72)}.got #frame i{border-color:var(--ok)}.got #tick{transform:scale(1)}.got #line,.photo #line,.off #line{display:none}
+#say{position:fixed;left:0;right:0;top:calc(40% + min(39vw,23vh,210px) + 22px);padding:0 28px;text-align:center;text-shadow:0 1px 4px #000}
+#foot{position:fixed;left:0;right:0;bottom:0;padding:16px 18px calc(18px + env(safe-area-inset-bottom));display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:center;justify-items:center}
+button{font:inherit;font-size:16px;color:#fff;background:rgba(0,0,0,.55);border:2px solid rgba(255,255,255,.7);border-radius:999px;min-height:52px;padding:0 20px}button:focus-visible{outline:4px solid #fff;outline-offset:3px}
+#shot{width:auto;min-height:60px;background:#fff;color:#111;border-color:#fff}.photo #shot{min-height:72px;font-size:20px;padding:0 30px}.got #foot,[hidden]{display:none!important}
+</style></head><body>
+<video id="v" playsinline muted autoplay></video>
+<div id="frame"><i></i><i></i><i></i><i></i><div id="line"></div><div id="tick"><svg width="60" height="60" viewBox="0 0 60 60" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 32l13 13 24-30"/></svg></div></div>
+<svg class="over" aria-hidden="true"><polygon id="mark" points=""/></svg>
+<p id="say" role="status">Opening the camera</p>
+<div id="foot"><button id="light" type="button" hidden aria-pressed="false">Light</button><button id="shot" type="button" disabled>Take a photo</button><button id="close" type="button">Close</button></div>
+<script>
+/* Finds the barcode on a box through the phone's camera, then hands it and one picture to the clinic's stock page that opened this one, and closes.
+   It knows nothing about the clinic's stock and keeps nothing. The barcode reader is zxing-wasm (MIT licence), a fixed version checked against its fingerprint. */
+/* ---------- Making sense of barcodes and printed words. No page or Google calls here, so test.js can check it. ---------- */
+const iso = (y, m, d) => { y = +y; m = +m; d = +(d || 0); if (y < 100) y += 2000; if (y < 2015 || y > 2099 || m < 1 || m > 12) return ''; const last = new Date(Date.UTC(y, m, 0)).getUTCDate(); if (d > last) return ''; return y + '-' + ('0' + m).slice(-2) + '-' + ('0' + (d || last)).slice(-2); }; // No day means the end of the month.
+const goodCode = c => /^\d{8,14}$/.test(c) && (c = c.padStart(14, '0')).split('').reduce((n, x, i) => n + x * (i % 2 ? 1 : 3), 0) % 10 === 0 ? c : '';
+/** GS1 text, as medicine and device makers use it: 01 product, 10 batch, 17 expiry. A part with no fixed length ends at the separator. Null if it doesn't fit the rules exactly. */
+function gs1(t) {
+  const FIX = { '00': 18, '01': 14, '02': 14, '11': 6, '12': 6, '13': 6, '15': 6, '16': 6, '17': 6, '20': 2 }, VAR = /^(10|21|22|30|37|9\d|71\d|24[0-3]|25[0134]|235|40[0-3]|42\d|70\d\d|80\d\d)/, out = {};
+  t = String(t).replace(/^\](d2|C1|Q3|e0)/, '').replace(/^\x1d/, '');
+  while (t) {
+    const f = FIX[t.slice(0, 2)]; let k, v;
+    if (f) { k = t.slice(0, 2); v = t.slice(2, 2 + f); if (v.length !== f || /\D/.test(v)) return null; t = t.slice(2 + f).replace(/^\x1d/, ''); }
+    else { const m = t.match(VAR); if (!m) return null; k = m[1]; const end = t.indexOf('\x1d'); v = t.slice(k.length, end < 0 ? undefined : end); t = end < 0 ? '' : t.slice(end + 1); if ((k === '10' || k === '21') && (!v || v.length > 20)) return null; }
+    out[k] = v;
+  }
+  return out;
+}
+/** HIBC, the other health barcode, common on US devices: +maker and product/$$3 date and lot. The last character is a check. Null if it doesn't fit. */
+function hibc(t) {
+  const A = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%', out = {}; t = String(t).replace(/^\*|\*$/g, '').toUpperCase();
+  if (!/^\+[A-Z0-9\-. $\/+%]{5,}$/.test(t) || A[t.slice(0, -1).split('').reduce((n, c) => n + A.indexOf(c), 0) % 43] !== t.slice(-1)) return null;
+  const alone = /^\+[$\d]/.test(t), parts = t.slice(1, alone ? -2 : -1).split('/'); // On its own, the second barcode also ends with a link character.
+  parts.forEach((x, i) => {
+    let m; if (!i && !alone) { if (/^[A-Z][A-Z0-9]{3}[A-Z0-9]{1,18}\d$/.test(x)) out.code = 'H' + x; return; }
+    if ((m = x.match(/^14D(20\d\d)(\d\d)(\d\d)$/))) { out.expiry = iso(m[1], m[2], m[3]); return; }
+    if (/^\$[^$+]/.test(x)) { out.batch = x.slice(1); return; } if (!/^\$\$[^+]/.test(x)) return;
+    x = x.slice(2).replace(/^(8\d\d|9\d{5})/, '');
+    const F = { 2: [/^2(\d\d)(\d\d)(\d\d)/, a => iso(a[3], a[1], a[2])], 3: [/^3(\d\d)(\d\d)(\d\d)/, a => iso(a[1], a[2], a[3])], 4: [/^4(\d\d)(\d\d)(\d\d)\d\d/, a => iso(a[1], a[2], a[3])], 5: [/^5(\d\d)(\d{3})/, jul], 6: [/^6(\d\d)(\d{3})\d\d/, jul], 7: [/^7/, () => ''] }[x[0]] || [/^([01]\d)(\d\d)/, a => iso(a[2], a[1])];
+    m = x.match(F[0]); if (m) { out.expiry = F[1](m); out.batch = x.slice(m[0].length); }
+  });
+  return out.code || out.batch || out.expiry ? out : null;
+}
+const jul = a => new Date(Date.UTC(2000 + +a[1], 0, +a[2])).toISOString().slice(0, 10);
+/** codes = [{ text, format, gs1 }], everything found on one photo. Some boxes split the details over two barcodes. clash is true when the photo shows more than one product or batch. */
+function fromCodes(codes) {
+  const r = { code: '', batch: '', expiry: '', clash: false }, put = (k, v) => { if (!v) return; if (r[k] && r[k] !== v) r.clash = true; else r[k] = v; }, shop = [];
+  codes.forEach(c => {
+    const t = String(c.text), plain = /^\(01\)\d{14}(\(|$)/.test(t) ? t.replace(/^\(01\)/, '01').replace(/\((\d{2,4})\)/g, '\x1d$1') : t, h = hibc(t);
+    // Some packs leave out the marker that says "GS1". Those count only if the product number's check digit is right.
+    const g = c.gs1 || /^\](d2|C1|Q3|e0)/.test(t) || goodCode((plain.match(/^01(\d{14})\x1d?(10|11|17|21)/) || [])[1] || '') ? gs1(plain) : null;
+    if (g) { put('code', goodCode(g['01'] || '')); put('batch', g['10']); if (g['17']) put('expiry', iso(g['17'].slice(0, 2), g['17'].slice(2, 4), g['17'].slice(4))); }
+    else if (/^\[\)>\x1e06\x1d/.test(t)) t.replace(/\x1e?\x04?$/, '').split('\x1d').slice(1).forEach(x => { // The other layout, mostly German packs.
+      if (/^8P/.test(x)) put('code', goodCode(x.slice(2))); else if (/^1T/.test(x)) put('batch', x.slice(2)); else if (/^D\d{6}$/.test(x)) put('expiry', iso(x.slice(1, 3), x.slice(3, 5), x.slice(5))); });
+    else if (h) { put('code', h.code); put('batch', h.batch); put('expiry', h.expiry); }
+    else if (/^(EAN|UPC)/i.test(c.format)) shop.push(goodCode(t));
+  });
+  // The ordinary shop barcode only helps if there is nothing better: US boxes can carry a different number on it.
+  if (!r.code) shop.forEach(x => put('code', x));
+  return r;
+}
+const $ = s => document.querySelector(s), v = $('#v'), body = document.body, say = t => { if ($('#say').textContent !== t) $('#say').textContent = t; };
+const CDN = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/', SUM = ['sha384-4bgR7L4gLLFj4JAqkIitb1UdvY6YljSWi2e40joYsNNWINRFTKQuWvMBMVIeFOgh', 'sha384-e1dVFHrX4R8BrSuqYyKC65taezRJ6znlrUR+y30+08/evqUQM6lF441rMNJmrBbu'];
+let want = location.hash === '#photo' ? 'photo' : 'scan', page = null, over = false, track = null, sound = null, reader = null;
+const wait = ms => new Promise(r => setTimeout(r, ms));
+/* Only the clinic's own kind of page, on Google's address for script pages, and only the one that opened this window. */
+addEventListener('message', e => { if (window.opener && e.source === window.opener && /^https:\/\/[a-z0-9-]+-script\.googleusercontent\.com$/.test(e.origin) && e.data && e.data.stock === 'start') { page = e.origin; mode(e.data.want === 'photo' ? 'photo' : 'scan'); } });
+if (window.opener) window.opener.postMessage({ camera: 'ready' }, '*');
+function mode(w) { want = w; body.classList.toggle('photo', w === 'photo'); if (track && !over) say(hint()); }
+const hint = () => want === 'photo' ? 'Fit the name and strength in the frame, then tap the button.' : 'Point at the square barcode';
+function load() {
+  return (async () => {
+    const wasm = fetch(CDN + 'reader/zxing_reader.wasm', { integrity: SUM[1] }).then(r => { if (!r.ok) throw new Error('reader'); return r.arrayBuffer(); });
+    await new Promise((ok, no) => document.head.append(Object.assign(document.createElement('script'), { src: CDN + 'iife/reader/index.js', integrity: SUM[0], crossOrigin: 'anonymous', onload: ok, onerror: no })));
+    ZXingWASM.prepareZXingModule({ overrides: { wasmBinary: await wasm } }); return ZXingWASM;
+  })();
+}
+async function open() {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    track = s.getVideoTracks()[0]; v.srcObject = s; await v.play();
+  } catch (e) { body.classList.add('off'); return say(e && e.name === 'NotAllowedError' ? 'The camera is blocked. Tap the button beside the web address, open the website settings and allow the camera. Then try again.' : 'The camera couldn\'t open. Please close this and use "Take a photo".'); }
+  const can = track.getCapabilities ? track.getCapabilities() : {};
+  if (can.zoom && can.zoom.max >= 1.7 && want === 'scan') track.applyConstraints({ advanced: [{ zoom: 1.7 }] }).catch(() => {}); // Phones can't focus very close, so a little zoom lets the box stay further away.
+  if (can.torch) { const b = $('#light'); b.hidden = false; b.onclick = () => { const on = b.getAttribute('aria-pressed') !== 'true'; track.applyConstraints({ advanced: [{ torch: on }] }).then(() => b.setAttribute('aria-pressed', on)).catch(() => {}); }; }
+  try { sound = new (window.AudioContext || window.webkitAudioContext)(); sound.resume().catch(() => {}); } catch (e) { sound = null; }
+  $('#shot').disabled = false; say(hint()); look();
+}
+/** The part of the picture inside the frame, a little wider, or all of it. */
+function area(all) {
+  const W = v.videoWidth, H = v.videoHeight, k = Math.max(innerWidth / W, innerHeight / H), f = $('#frame').getBoundingClientRect(), ox = (innerWidth - W * k) / 2, oy = (innerHeight - H * k) / 2, m = f.width * .15;
+  if (all) return { x: 0, y: 0, w: W, h: H, k, ox, oy }; const x = Math.max(0, (f.left - m - ox) / k), y = Math.max(0, (f.top - m - oy) / k);
+  return { x, y, w: Math.min(W - x, (f.width + 2 * m) / k), h: Math.min(H - y, (f.height + 2 * m) / k), k, ox, oy };
+}
+async function look() {
+  try { reader = await load(); } catch (e) { return say('The barcode reader didn\'t load. Please tap "Take a photo".'); }
+  const c = document.createElement('canvas'), x = c.getContext('2d', { willReadFrequently: true }), seen = new Map(), began = Date.now(); let first = 0;
+  for (let n = 0; !over; n++) {
+    if (want !== 'scan' || v.readyState < 2 || !v.videoWidth || document.hidden) { await wait(120); continue; }
+    const a = area(n % 3 === 2), s = Math.min(1, (n % 3 === 2 ? 1500 : 1000) / Math.max(a.w, a.h)); c.width = Math.round(a.w * s); c.height = Math.round(a.h * s); x.drawImage(v, a.x, a.y, a.w, a.h, 0, 0, c.width, c.height);
+    let found = []; try { found = (await reader.readBarcodes(x.getImageData(0, 0, c.width, c.height), { tryHarder: true, tryRotate: true, tryDownscale: true, binarizer: n % 2 ? 'GlobalHistogram' : 'LocalAverage', maxNumberOfSymbols: 6, textMode: 'Plain' })).filter(r => r.isValid); } catch (e) { console.warn('Reader: ' + e); }
+    if (over || want !== 'scan') continue;
+    found.forEach(r => { const o = seen.get(r.text) || { n: 0, code: { text: r.text, format: r.format, gs1: r.contentType === 'GS1' } }; o.n++; seen.set(r.text, o); });
+    if (found.length) $('#mark').setAttribute('points', ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'].map(q => { const pt = found[0].position[q]; return ((pt.x / s + a.x) * a.k + a.ox).toFixed(1) + ',' + ((pt.y / s + a.y) * a.k + a.oy).toFixed(1); }).join(' '));
+    // A striped code can be misread once, so it has to be seen twice. Square codes check themselves.
+    const codes = [...seen.values()].filter(o => o.n > 1 || /matrix|qr/i.test(o.code.format)).map(o => o.code), got = fromCodes(codes);
+    if (got.clash) { seen.clear(); first = 0; $('#mark').setAttribute('points', ''); say('I can see more than one box. Please show one at a time.'); await wait(500); continue; }
+    if (got.code && got.batch && got.expiry) return finish(codes);
+    if (got.code || got.batch || got.expiry) { first = first || Date.now(); if (Date.now() - first > 2500) return finish(codes); say('Got the first code. Looking for the batch and date.'); }
+    else if (found.length) say('That code has no product details. Try the square one.'); else if (Date.now() - began > 12000) say('No barcode? Tap "Take a photo".');
+    await wait(30);
+  }
+}
+/** Seen, heard and, on phones that allow it, felt. iPhones don't let web pages vibrate. */
+async function finish(codes) {
+  if (over) return; over = true; let beeped = false;
+  const k = Math.min(1, 2000 / Math.max(v.videoWidth, v.videoHeight)), c = document.createElement('canvas'); c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); v.pause();
+  body.classList.add('got'); say('Got it'); if (navigator.vibrate) navigator.vibrate(80);
+  if (sound && sound.state === 'running') { const o = sound.createOscillator(), g = sound.createGain(), t = sound.currentTime; o.frequency.value = 1750; g.gain.setValueAtTime(.25, t); g.gain.exponentialRampToValueAtTime(.001, t + .16); o.connect(g).connect(sound.destination); o.start(t); o.stop(t + .17); beeped = true; }
+  const shot = await new Promise(r => c.toBlob(r, 'image/jpeg', .88)); await wait(450); stop();
+  if (window.opener && page) { window.opener.postMessage({ camera: 'done', codes, shot, beeped }, page); window.close(); await wait(900); say('Done. You can close this and go back to the stock page.'); }
+  else { const g = fromCodes(codes); say(codes.length ? 'Found' + (g.batch ? ': batch ' + g.batch : ' a product code') + (g.expiry ? ', use by ' + g.expiry.split('-').reverse().join('/') : '') + '. Nothing was saved. To add stock, open the scanner from the stock page.' : 'Photo taken, but not saved. Open the scanner from the stock page.'); }
+}
+const stop = () => { if (track) track.stop(); }; addEventListener('pagehide', stop);
+$('#shot').onclick = () => finish([]); $('#close').onclick = () => { over = true; stop(); window.close(); setTimeout(() => say('You can close this and go back to the stock page.'), 500); };
+mode(want); open();
+</script></body></html>
